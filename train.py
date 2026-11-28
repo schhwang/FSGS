@@ -34,6 +34,30 @@ from argparse import ArgumentParser, Namespace
 from arguments import ModelParams, PipelineParams, OptimizationParams
 from lpipsPyTorch import lpips
 
+@torch.no_grad()
+def make_edge_weights(gt_image, beta):
+    import torch.nn.functional as F
+
+    gray = (
+        0.299 * gt_image[0]
+        + 0.587 * gt_image[1]
+        + 0.114 * gt_image[2]
+    )[None, None]  # [1, 1, H, W]
+
+    sobel_x = gt_image.new_tensor([
+        [-1, 0, 1],
+        [-2, 0, 2],
+        [-1, 0, 1],
+    ])
+    kernels = torch.stack((sobel_x, sobel_x.T)).unsqueeze(1)
+
+    padded = F.pad(gray, (1, 1, 1, 1), mode="replicate")
+    gradients = F.conv2d(padded, kernels)  # [1, 2, H, W]
+    strength = torch.linalg.vector_norm(gradients, dim=1)  # [1, H, W]
+
+    edge = strength / strength.amax().clamp_min(1e-8)
+    weights = 1.0 + beta * edge
+    return weights / weights.mean()
 
 def training(dataset, opt, pipe, args):
     testing_iterations, saving_iterations, checkpoint_iterations, checkpoint, debug_from = args.test_iterations, \
@@ -56,6 +80,7 @@ def training(dataset, opt, pipe, args):
     progress_bar = tqdm(range(first_iter, opt.iterations), desc="Training progress")
 
     viewpoint_stack, pseudo_stack = None, None
+    edge_weights_by_view = {}
     ema_loss_for_log = 0.0
     first_iter += 1
     for iteration in range(first_iter, opt.iterations + 1):
@@ -93,7 +118,24 @@ def training(dataset, opt, pipe, args):
 
         # Loss
         gt_image = viewpoint_cam.original_image.cuda()
-        Ll1 =  l1_loss_mask(image, gt_image)
+        if args.edge_beta > 0:
+            view_name = viewpoint_cam.image_name
+
+            if view_name not in edge_weights_by_view:
+                # 이 LLFF 실행에서 기존 L1과 전체 RGB 평균 L1의 일치를 확인한다.
+                with torch.no_grad():
+                    original_l1 = l1_loss_mask(image, gt_image)
+                    plain_l1 = (image - gt_image).abs().mean()
+                    torch.testing.assert_close(original_l1, plain_l1)
+
+                edge_weights_by_view[view_name] = make_edge_weights(
+                    gt_image, args.edge_beta
+                )
+
+            weights = edge_weights_by_view[view_name]  # [1, H, W]
+            Ll1 = ((image - gt_image).abs() * weights).mean()
+        else:
+            Ll1 = l1_loss_mask(image, gt_image)
         loss = ((1.0 - opt.lambda_dssim) * Ll1 + opt.lambda_dssim * (1.0 - ssim(image, gt_image)))
 
 
@@ -263,6 +305,16 @@ if __name__ == "__main__":
     parser.add_argument("--checkpoint_iterations", nargs="+", type=int, default=[50_00, 10_000])
     parser.add_argument("--start_checkpoint", type=str, default = None)
     parser.add_argument("--train_bg", action="store_true")
+
+    parser.add_argument(
+        "--edge_beta",
+        type=float,
+        default=0.0,
+        help="Strength of edge weighting for the real-view RGB L1 loss.",
+    )
+    args = parser.parse_args(sys.argv[1:])
+    if args.edge_beta < 0:
+        parser.error("--edge_beta must be non-negative")
     args = parser.parse_args(sys.argv[1:])
     args.save_iterations.append(args.iterations)
 
