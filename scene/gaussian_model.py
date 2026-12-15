@@ -408,9 +408,127 @@ class GaussianModel:
                                               torch.max(self.get_scaling, dim=1).values > (scene_extent))
 
         new_indices = nearest_indices[selected_pts_mask].reshape(-1).long()
-        source_xyz = self._xyz[selected_pts_mask].repeat(1, N, 1).reshape(-1, 3)
+        # Match each source Gaussian with its three neighbors
+        source_xyz = self._xyz[selected_pts_mask].repeat_interleave(
+            N, dim=0
+        )
         target_xyz = self._xyz[new_indices]
-        new_xyz = (source_xyz + target_xyz) / 2
+
+        # Number of candidate Gaussian pairs
+        n = len(new_indices)
+
+        votes = new_indices.new_zeros(n)
+        valid = new_indices.new_zeros(n)
+
+        if n:
+
+            # 1. Sample five points along each 3D segment
+            t = source_xyz.new_tensor(
+                [0., 0.25, 0.5, 0.75, 1.]
+            )[None, :, None]
+
+            q = torch.lerp(
+                source_xyz[:, None],
+                target_xyz[:, None],
+                t
+            )
+
+            qh = torch.cat(
+                [q, torch.ones_like(q[..., :1])],
+                dim=-1
+            )
+
+            # 2. Inspect actual training views
+            for cam in self.unpool_cams:
+
+                d = torch.as_tensor(
+                    cam.depth_image,
+                    device=q.device,
+                    dtype=q.dtype
+                )
+
+                h, w = d.shape
+
+                # 3. Project 3D sample points into the camera
+                clip = qh @ cam.full_proj_transform
+
+                z = clip[..., 3]
+
+                uv = (
+                    clip[..., :2]
+                    / z.clamp_min(1e-6)[..., None]
+                )
+
+                scale = q.new_tensor([w, h])
+
+                # 4. Check image bounds and camera depth range
+                inside = (
+                    uv.abs() <= 1 - 1 / scale
+                ).all(dim=-1)
+
+                ok = (
+                    inside
+                    & (z > cam.znear)
+                    & (z < cam.zfar)
+                ).all(dim=1)
+
+                # Exclude segments with insufficient pixel spacing
+                steps = (
+                    uv.diff(dim=1) * scale / 2
+                ).norm(dim=-1)
+
+                ok &= steps.amin(dim=1) >= 1.0
+
+                # 5. Obtain depth values through bilinear sampling
+                values = torch.nn.functional.grid_sample(
+                    d[None, None],
+                    uv[None],
+                    mode="bilinear",
+                    padding_mode="border",
+                    align_corners=False
+                )[0, 0]
+
+                # 6. Compute adjacent depth differences
+                delta = values.diff(dim=1).abs()
+
+                total = delta.sum(dim=1)
+
+                # Ignore negligible depth variations
+                ok &= (
+                    torch.isfinite(total)
+                    & (total > 0.05 * d.std())
+                )
+
+                # 7. Compute depth-change concentration
+                score = (
+                    delta.amax(dim=1)
+                    / (total + 1e-8)
+                )
+
+                # 8. Count valid and discontinuous views
+                valid += ok.long()
+
+                votes += (
+                    ok & (score >= 0.70)
+                ).long()
+
+        # 9. Reject pairs with discontinuity in at least two views
+        keep = votes < 2
+
+        # 10. Record the actual effect of the proposed method
+        print(
+            f"[Unpool] candidates={n} "
+            f"eligible={(valid >= 2).sum().item()} "
+            f"blocked={(~keep).sum().item()}",
+            flush=True
+        )
+
+        # 11. Generate Gaussians only for accepted pairs
+        new_indices = new_indices[keep]
+
+        new_xyz = (
+            source_xyz[keep] + target_xyz[keep]
+        ) / 2
         new_scaling = self._scaling[new_indices]
         new_rotation = torch.zeros_like(self._rotation[new_indices])
         new_rotation[:, 0] = 1
