@@ -43,6 +43,8 @@ def training(dataset, opt, pipe, args):
     gaussians = GaussianModel(args)
     scene = Scene(args, gaussians, shuffle=False)
     gaussians.training_setup(opt)
+
+    gaussians.unpool_cams = scene.getTrainCameras()
     if checkpoint:
         (model_params, first_iter) = torch.load(checkpoint)
         gaussians.restore(model_params, opt)
