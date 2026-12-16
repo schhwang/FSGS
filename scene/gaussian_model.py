@@ -408,7 +408,7 @@ class GaussianModel:
                                               torch.max(self.get_scaling, dim=1).values > (scene_extent))
 
         new_indices = nearest_indices[selected_pts_mask].reshape(-1).long()
-        source_xyz = self._xyz[selected_pts_mask].repeat(1, N, 1).reshape(-1, 3)
+        source_xyz = self._xyz[selected_pts_mask].repeat_interleave(N, dim=0)
         target_xyz = self._xyz[new_indices]
         new_xyz = (source_xyz + target_xyz) / 2
         new_scaling = self._scaling[new_indices]
