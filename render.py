@@ -30,26 +30,156 @@ from utils.graphics_utils import getWorld2View2
 from utils.pose_utils import generate_ellipse_path, generate_spiral_path
 from utils.general_utils import vis_depth
 
+import json
 
-def render_set(model_path, name, iteration, views, gaussians, pipeline, background, args):
-    render_path = os.path.join(model_path, name, "ours_{}".format(iteration), "renders")
-    gts_path = os.path.join(model_path, name, "ours_{}".format(iteration), "gt")
+from utils.detail_recovery import (
+    prepare_source,
+    recover_detail
+)
+
+
+def render_set(
+    model_path,
+    name,
+    iteration,
+    views,
+    gaussians,
+    pipeline,
+    background,
+    args,
+    sources=None
+):
+
+    render_path = os.path.join(
+        model_path, name,
+        f"ours_{iteration}", "renders"
+    )
+
+    gts_path = os.path.join(
+        model_path, name,
+        f"ours_{iteration}", "gt"
+    )
 
     makedirs(render_path, exist_ok=True)
     makedirs(gts_path, exist_ok=True)
 
-    for idx, view in enumerate(tqdm(views, desc="Rendering progress")):
-        rendering = render(view, gaussians, pipeline, background)
-        gt = view.original_image[0:3, :, :]
-        torchvision.utils.save_image(rendering["render"], os.path.join(render_path, view.image_name + '.png'))
-                                            #'{0:05d}'.format(idx) + ".png"))
-        torchvision.utils.save_image(gt, os.path.join(gts_path, view.image_name + ".png"))
+    stats_all = {}
+
+    if sources is not None:
+
+        mdr_root = os.path.join(
+            model_path, name,
+            f"mdr_{iteration}"
+        )
+
+        mdr_render = os.path.join(
+            mdr_root, "renders"
+        )
+
+        mdr_gt = os.path.join(
+            mdr_root, "gt"
+        )
+
+        mdr_masks = os.path.join(
+            mdr_root, "masks"
+        )
+
+        for folder in (mdr_render, mdr_gt, mdr_masks):
+            makedirs(folder, exist_ok=True)
+
+    for view in tqdm(views, desc="Rendering progress"):
+
+        rendering = render(
+            view, gaussians, pipeline, background
+        )
+
+        filename = view.image_name + ".png"
+
+        # Original NeighborFix rendering
+
+        torchvision.utils.save_image(
+            rendering["render"],
+            os.path.join(render_path, filename)
+        )
+
+        # MDR uses only rendered data and train sources
+
+        if sources is not None:
+
+            corrected, mask, stats = recover_detail(
+                view,
+                rendering,
+                sources
+            )
+
+            assert np.isfinite(corrected).all()
+
+            torchvision.utils.save_image(
+                torch.from_numpy(corrected),
+                os.path.join(mdr_render, filename)
+            )
+
+            cv2.imwrite(
+                os.path.join(mdr_masks, filename),
+                mask.astype(np.uint8) * 255
+            )
+
+            stats_all[view.image_name] = stats
+
+            print(
+                f"[MDR] {view.image_name} "
+                f"corrected: "
+                f"{stats['corrected_ratio'] * 100:.2f}%"
+            )
+
+        # Save GT for evaluation only
+
+        gt = view.original_image[:3, :, :]
+
+        torchvision.utils.save_image(
+            gt,
+            os.path.join(gts_path, filename)
+        )
+
+        if sources is not None:
+
+            torchvision.utils.save_image(
+                gt,
+                os.path.join(mdr_gt, filename)
+            )
 
         if args.render_depth:
-            depth_map = vis_depth(rendering['depth'][0].detach().cpu().numpy())
-            np.save(os.path.join(render_path, view.image_name + '_depth.npy'), rendering['depth'][0].detach().cpu().numpy())
-            cv2.imwrite(os.path.join(render_path, view.image_name + '_depth.png'), depth_map)
 
+            raw_depth = (
+                rendering["depth"][0]
+                .detach().cpu().numpy()
+            )
+
+            np.save(
+                os.path.join(
+                    render_path,
+                    view.image_name + "_depth.npy"
+                ),
+                raw_depth
+            )
+
+            cv2.imwrite(
+                os.path.join(
+                    render_path,
+                    view.image_name + "_depth.png"
+                ),
+                vis_depth(raw_depth)
+            )
+
+    if sources is not None:
+
+        with open(
+            os.path.join(mdr_root, "mdr_stats.json"),
+            "w",
+            encoding="utf-8"
+        ) as f:
+
+            json.dump(stats_all, f, indent=2)
 
 
 def render_video(source_path, model_path, iteration, views, gaussians, pipeline, background, fps=30):
@@ -98,8 +228,48 @@ def render_sets(dataset : ModelParams, pipeline : PipelineParams, args):
         if not args.skip_train:
             render_set(dataset.model_path, "train", scene.loaded_iter, scene.getTrainCameras(), gaussians, pipeline, background, args)
         if not args.skip_test:
-            render_set(dataset.model_path, "test", scene.loaded_iter, scene.getTestCameras(), gaussians, pipeline, background, args)
 
+            sources = None
+
+            if args.mdr:
+
+                train_views = scene.getTrainCameras()
+
+                assert len(train_views) == 3
+
+                print(
+                    "MDR source images:",
+                    [v.image_name for v in train_views]
+                )
+
+                sources = []
+
+                for v in train_views:
+
+                    pkg = render(
+                        v,
+                        gaussians,
+                        pipeline,
+                        background
+                    )
+
+                    sources.append(
+                        prepare_source(v, pkg)
+                    )
+
+                print("MDR source preparation completed")
+
+            render_set(
+                dataset.model_path,
+                "test",
+                scene.loaded_iter,
+                scene.getTestCameras(),
+                gaussians,
+                pipeline,
+                background,
+                args,
+                sources=sources
+            )
 
 
 if __name__ == "__main__":
@@ -114,6 +284,7 @@ if __name__ == "__main__":
     parser.add_argument("--video", action="store_true")
     parser.add_argument("--fps", default=30, type=int)
     parser.add_argument("--render_depth", action="store_true")
+    parser.add_argument("--mdr", action="store_true")
     args = get_combined_args(parser)
     print("Rendering " + args.model_path)
 
