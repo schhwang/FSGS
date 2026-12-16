@@ -18,7 +18,7 @@ from utils.sh_utils import eval_sh
 
 
 def render(viewpoint_camera, pc, pipe, bg_color : torch.Tensor, scaling_modifier = 1.0,
-           override_color = None, white_bg = False):
+           override_color = None, white_bg = False, gd_train=False):
     """
     Render the scene.
 
@@ -61,6 +61,18 @@ def render(viewpoint_camera, pc, pipe, bg_color : torch.Tensor, scaling_modifier
     means3D = pc.get_xyz
     means2D = screenspace_points
     opacity = pc.get_opacity
+
+    factor = (
+        pc.gd_mask
+        if gd_train
+        else getattr(pc, "gd_keep", None)
+    )
+
+    if factor is not None:
+
+        assert factor.shape == opacity.shape
+
+        opacity = opacity * factor
 
     # If precomputed 3d covariance is provided, use it. If not, then it will be computed from
     # scaling / rotation by the rasterizer.
@@ -127,6 +139,9 @@ def render(viewpoint_camera, pc, pipe, bg_color : torch.Tensor, scaling_modifier
     # They will be excluded from value updates used in the splitting criteria.
     return {"render": rendered_image,
             "viewspace_points": screenspace_points,
-            "visibility_filter" : radii > 0,
+            "visibility_filter": (
+                (radii > 0) & factor[:, 0].bool()
+                if gd_train else radii > 0
+            ),
             "radii": radii,
             "depth": depth}

@@ -297,6 +297,8 @@ class GaussianModel:
         return optimizable_tensors
 
     def _prune_optimizer(self, mask):
+        if hasattr(self, "gd_birth"):
+            self.gd_birth = self.gd_birth[mask]
         optimizable_tensors = {}
         for group in self.optimizer.param_groups:
             if group["name"] in ['bg_color']:
@@ -387,6 +389,17 @@ class GaussianModel:
              "opacity": new_opacities,
              "scaling": new_scaling,
              "rotation": new_rotation}
+
+        if hasattr(self, "gd_birth"):
+            born = self.gd_birth.new_full(
+                (new_xyz.shape[0], 1),
+                self.gd_step
+            )
+
+            self.gd_birth = torch.cat(
+                (self.gd_birth, born),
+                dim=0
+            )
 
         optimizable_tensors = self.cat_tensors_to_optimizer(d)
         self._xyz = optimizable_tensors["xyz"]

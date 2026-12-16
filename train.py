@@ -43,6 +43,58 @@ def training(dataset, opt, pipe, args):
     gaussians = GaussianModel(args)
     scene = Scene(args, gaussians, shuffle=False)
     gaussians.training_setup(opt)
+
+    import csv
+    import time
+    from pathlib import Path
+
+    mode = args.gd_mode
+
+    assert mode in ("off", "drop", "a", "ab")
+
+    if checkpoint:
+        raise ValueError(
+            "Use fresh training for this experiment"
+        )
+
+    root = Path(args.model_path)
+
+    rng = torch.Generator(
+        device="cuda"
+    ).manual_seed(2026)
+
+    if mode == "ab":
+
+        gaussians.gd_birth = torch.full_like(
+            gaussians.get_opacity,
+            -500,
+            dtype=torch.int32
+        )
+
+    fp = (
+        root / "training_iterations.csv"
+    ).open("w", newline="")
+
+    writer = csv.writer(fp)
+
+    writer.writerow([
+        "iter",
+        "sec",
+        "camera",
+        "loss",
+        "l1",
+        "real_depth",
+        "pseudo_depth",
+        "count",
+        "p_mean",
+        "dropped",
+        "young",
+        "alloc_MiB",
+        "peak_MiB",
+        "reserved_peak_MiB"
+    ])
+
+    start = time.perf_counter()
     if checkpoint:
         (model_params, first_iter) = torch.load(checkpoint)
         gaussians.restore(model_params, opt)
@@ -87,7 +139,55 @@ def training(dataset, opt, pipe, args):
             viewpoint_stack = scene.getTrainCameras().copy()
 
         viewpoint_cam = viewpoint_stack.pop(randint(0, len(viewpoint_stack)-1))
-        render_pkg = render(viewpoint_cam, gaussians, pipe, background)
+        gaussians.gd_step = iteration
+
+        n = gaussians.get_xyz.shape[0]
+
+        depth_loss_pseudo = None
+
+        p = None
+
+        young = 0
+
+        if mode != "off":
+
+            p = torch.full(
+                (n, 1),
+                0.2,
+                device="cuda"
+            )
+
+            if mode == "ab":
+
+                assert gaussians.gd_birth.shape == p.shape
+
+                age = (
+                    iteration
+                    - gaussians.gd_birth
+                    - 1
+                )
+
+                p *= (
+                    age.float() / 500
+                ).clamp(0, 1)
+
+                young = (age < 500).sum().item()
+
+            gaussians.gd_keep = 1 - p
+
+            gaussians.gd_mask = torch.rand(
+                p.shape,
+                device=p.device,
+                generator=rng
+            ) >= p
+
+        render_pkg = render(
+            viewpoint_cam,
+            gaussians,
+            pipe,
+            background,
+            gd_train=mode != "off"
+        )
         image, viewspace_point_tensor, visibility_filter, radii = render_pkg["render"], render_pkg["viewspace_points"], render_pkg["visibility_filter"], render_pkg["radii"]
 
 
@@ -118,7 +218,13 @@ def training(dataset, opt, pipe, args):
                 pseudo_stack = scene.getPseudoCameras().copy()
             pseudo_cam = pseudo_stack.pop(randint(0, len(pseudo_stack) - 1))
 
-            render_pkg_pseudo = render(pseudo_cam, gaussians, pipe, background)
+            render_pkg_pseudo = render(
+                pseudo_cam,
+                gaussians,
+                pipe,
+                background,
+                gd_train=mode == "drop"
+            )
             rendered_depth_pseudo = render_pkg_pseudo["depth"][0]
             midas_depth_pseudo = estimate_depth(render_pkg_pseudo["render"], mode='train')
 
@@ -131,7 +237,43 @@ def training(dataset, opt, pipe, args):
                 loss += loss_scale * args.depth_pseudo_weight * depth_loss_pseudo
 
 
+        if not torch.isfinite(loss).item():
+            raise FloatingPointError(iteration)
+
         loss.backward()
+
+        writer.writerow([
+            iteration,
+            time.perf_counter() - start,
+            viewpoint_cam.image_name,
+            loss.item(),
+            Ll1.item(),
+            depth_loss.item(),
+
+            "" if depth_loss_pseudo is None
+            else depth_loss_pseudo.item(),
+
+            n,
+
+            0 if p is None
+            else p.mean().item(),
+
+            0 if p is None
+            else (
+                ~gaussians.gd_mask
+            ).float().mean().item(),
+
+            young,
+
+            torch.cuda.memory_allocated() / 2**20,
+
+            torch.cuda.max_memory_allocated() / 2**20,
+
+            torch.cuda.max_memory_reserved() / 2**20
+        ])
+
+        if iteration % 50 == 0 or iteration == opt.iterations:
+            fp.flush()
         with torch.no_grad():
             # Progress bar
             ema_loss_for_log = 0.4 * loss.item() + 0.6 * ema_loss_for_log
@@ -148,6 +290,26 @@ def training(dataset, opt, pipe, args):
             if iteration > first_iter and (iteration in saving_iterations):
                 print("\n[ITER {}] Saving Gaussians".format(iteration))
                 scene.save(iteration)
+
+                if mode != "off":
+
+                    folder = (
+                        root
+                        / "point_cloud"
+                        / f"iteration_{iteration}"
+                    )
+
+                    np.save(
+                        folder / "gd_keep.npy",
+                        gaussians.gd_keep.cpu().numpy()
+                    )
+
+                    if mode == "ab":
+
+                        np.save(
+                            folder / "gd_birth.npy",
+                            gaussians.gd_birth.cpu().numpy()
+                        )
 
             if iteration > first_iter and (iteration in checkpoint_iterations):
                 print("\n[ITER {}] Saving Checkpoint".format(iteration))
@@ -174,6 +336,9 @@ def training(dataset, opt, pipe, args):
             if (iteration - args.start_sample_pseudo - 1) % opt.opacity_reset_interval == 0 and \
                     iteration > args.start_sample_pseudo:
                 gaussians.reset_opacity()
+
+
+    fp.close()
 
 
 def prepare_output_and_logger(args):

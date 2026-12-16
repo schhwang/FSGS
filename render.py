@@ -91,6 +91,30 @@ def render_sets(dataset : ModelParams, pipeline : PipelineParams, args):
         bg_color = [1,1,1] if dataset.white_background else [0, 0, 0]
         background = torch.tensor(bg_color, dtype=torch.float32, device="cuda")
 
+        if getattr(args, "gd_mode", "off") != "off":
+
+            f = os.path.join(
+                args.model_path,
+                "point_cloud",
+                f"iteration_{scene.loaded_iter}",
+                "gd_keep.npy"
+            )
+
+            gaussians.gd_keep = torch.from_numpy(
+                np.load(f)
+            ).cuda()
+
+            assert (
+                gaussians.gd_keep.shape
+                == gaussians.get_opacity.shape
+            )
+
+            print(
+                "GD evaluation",
+                args.gd_mode,
+                gaussians.gd_keep.mean().item()
+            )
+
         if args.video:
             render_video(dataset.source_path, dataset.model_path, scene.loaded_iter, scene.getTestCameras(),
                          gaussians, pipeline, background, args.fps)
