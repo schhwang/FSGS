@@ -28,6 +28,8 @@ from utils.spread_loss import (
     CONTRAST_THRESHOLD,
     SPREAD_SCALE,
 )
+
+SPREAD_START_ITER = 4001
 from utils.depth_utils import estimate_depth
 from gaussian_renderer import render, network_gui
 import sys
@@ -100,12 +102,20 @@ def training(dataset, opt, pipe, args):
         # Loss
         gt_image = viewpoint_cam.original_image.cuda()
         Ll1 =  l1_loss_mask(image, gt_image)
-        # Signed residual spread loss
-        # Only use the real training view
-        loss_spread, spread_active_ratio = spread_loss(
-            image,
-            gt_image
-        )
+        # Late application of Spread Loss
+        spread_enabled = iteration >= SPREAD_START_ITER
+
+        if spread_enabled:
+
+            loss_spread, spread_active_ratio = spread_loss(
+                image,
+                gt_image
+            )
+
+        else:
+
+            loss_spread = image.new_zeros(())
+            spread_active_ratio = image.new_zeros(())
         loss = ((1.0 - opt.lambda_dssim) * Ll1 + opt.lambda_dssim * (1.0 - ssim(image, gt_image)))
 
 
@@ -142,7 +152,11 @@ def training(dataset, opt, pipe, args):
                 loss_scale = min((iteration - args.start_sample_pseudo) / 500., 1)
                 loss += loss_scale * args.depth_pseudo_weight * depth_loss_pseudo
 
-        loss = loss + SPREAD_WEIGHT * loss_spread
+        # Apply Spread Loss only during late training
+        if spread_enabled:
+
+            loss = loss + SPREAD_WEIGHT * loss_spread
+
         loss.backward()
         with torch.no_grad():
             # Progress bar
