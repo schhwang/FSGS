@@ -50,7 +50,7 @@ def training(dataset, opt, pipe, args):
 
     mode = args.gd_mode
 
-    assert mode in ("off", "drop", "a", "ab")
+    assert mode in ("off", "drop", "a", "b", "ab")
 
     if checkpoint:
         raise ValueError(
@@ -63,7 +63,7 @@ def training(dataset, opt, pipe, args):
         device="cuda"
     ).manual_seed(2026)
 
-    if mode == "ab":
+    if mode in ("b", "ab"):
 
         gaussians.gd_birth = torch.full_like(
             gaussians.get_opacity,
@@ -157,7 +157,7 @@ def training(dataset, opt, pipe, args):
                 device="cuda"
             )
 
-            if mode == "ab":
+            if mode in ("b", "ab"):
 
                 assert gaussians.gd_birth.shape == p.shape
 
@@ -223,7 +223,7 @@ def training(dataset, opt, pipe, args):
                 gaussians,
                 pipe,
                 background,
-                gd_train=mode == "drop"
+                gd_train=mode in ("drop", "b")
             )
             rendered_depth_pseudo = render_pkg_pseudo["depth"][0]
             midas_depth_pseudo = estimate_depth(render_pkg_pseudo["render"], mode='train')
@@ -304,7 +304,7 @@ def training(dataset, opt, pipe, args):
                         gaussians.gd_keep.cpu().numpy()
                     )
 
-                    if mode == "ab":
+                    if mode in ("b", "ab"):
 
                         np.save(
                             folder / "gd_birth.npy",
